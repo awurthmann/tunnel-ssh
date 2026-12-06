@@ -227,4 +227,7 @@ Potential future work: automated macOS tests, configurable expiration, reconnect
 
 ## License
 
-Private development project. No open-source license has been selected.
+This project is released into the public domain under
+[The Unlicense](LICENSE).
+
+You are free to use, copy, modify, distribute, and sell this software for any purpose, commercial or non-commercial.
