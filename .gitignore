@@ -1,0 +1,6 @@
+.DS_Store
+*.sock
+*.info
+.tunnel-ssh/
+.env
+.env.*

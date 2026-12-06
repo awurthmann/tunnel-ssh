@@ -1,0 +1,230 @@
+#!/bin/bash
+# tunnel-ssh 0.2.1 | macOS Bash 3.2 compatible
+set -u
+umask 077
+export LC_ALL=C
+state="$HOME/.tunnel-ssh"
+fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+usage() { cat <<'HELP'
+tunnel-ssh 0.2.1
+Usage:
+  tunnel-ssh -host HOST [-app APP] [-port PORT] [options]
+  tunnel-ssh PROFILE [options]
+  tunnel-ssh list | status | stop PORT | stop-all | cleanup
+  tunnel-ssh profile save NAME -host HOST [options]
+  tunnel-ssh profile list | show NAME | delete NAME
+Tunnel management:
+  list             List active managed tunnels
+  status           Display active tunnel status
+  stop PORT        Stop the tunnel on local PORT
+  stop-all         Stop all managed tunnels
+  cleanup          Remove stale tunnel records
+Apps: none (default), vnc, screen-sharing, browser, chrome, safari,
+      firefox, edge, brave
+Options (single or double dash):
+  -host HOST       SSH host or config alias, optionally USER@HOST
+  -user USER       SSH username (must match USER@HOST if both supplied)
+  -ssh-port PORT   SSH port (default: SSH configuration or 22)
+  -target HOST     Destination from SSH server (default: localhost)
+  -port PORT       Remote service port (required for none)
+  -app APP         Application to launch
+  -protocol http|https  Browser protocol (default: http)
+  -path /PATH      Browser URL path (default: /)
+  -start-port PORT Start descending port search (default: 65534)
+  -local-port PORT Require a particular local port
+  -identity FILE   SSH identity file
+  -timeout SEC     SSH connect timeout (default: 10)
+  -verbose         SSH diagnostics
+  -help            Show usage
+  -version         Show version
+HELP
+}
+case "${1:-}" in -h|-help|--help|'') usage; exit 0;; -version|--version) echo 'tunnel-ssh 0.2.1'; exit 0;; esac
+[[ ! -L "$state" ]] || fail 'State directory is a symbolic link'
+mkdir -p "$state" "$state/profiles" || fail 'Cannot create state directory'
+[[ -O "$state" && -O "$state/profiles" && ! -L "$state/profiles" ]] || fail 'Unsafe state directory ownership or type'
+chmod 700 "$state" "$state/profiles" || fail 'Cannot secure state directory'
+valid_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_name() { [[ "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; }
+lock="$state/.lock"
+locked=0; pending=; tmp=; dest=
+finish() {
+  [[ -z "$pending" ]] || { ssh -F /dev/null -S "$pending" -O exit -- "$dest" >/dev/null 2>&1 || :; rm -f "$pending"; }
+  [[ -z "$tmp" ]] || rm -f "$tmp"
+  if (( locked )); then rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null || :; fi
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+acquire() {
+  mkdir "$lock" 2>/dev/null || fail "State locked by another invocation. If no invocation is running, remove $lock manually."
+  locked=1; printf '%s\n' "$$" > "$lock/pid"
+}
+release() { rm -f "$lock/pid"; rmdir "$lock" || fail 'Cannot release lock'; locked=0; }
+read_info() {
+  { IFS= read -r mdest && IFS= read -r mtarget && IFS= read -r mapp && { IFS= read -r mkey || mkey=legacy; }; } < "$1"
+}
+active() { [[ -S "$state/$1.sock" ]] && ssh -F /dev/null -S "$state/$1.sock" -O check -- "$mdest" >/dev/null 2>&1; }
+stop_one() {
+  local p="$1"
+  valid_port "$p" || return 1
+  p=$((10#$p))
+  [[ -f "$state/$p.info" ]] && read_info "$state/$p.info" || return 1
+  if active "$p"; then ssh -F /dev/null -S "$state/$p.sock" -O exit -- "$mdest" >/dev/null 2>&1 || return 1; fi
+  rm -f "$state/$p.info" "$state/$p.sock"
+  printf 'Stopped tunnel on port %s\n' "$p"
+}
+case "$1" in
+ list|status|cleanup|stop|stop-all)
+  cmd=$1; shift; acquire
+  if [[ "$cmd" == stop ]]; then [[ $# == 1 ]] || fail 'Specify one local port'; stop_one "$1" || fail 'Cannot stop tunnel'; exit 0; fi
+  [[ $# == 0 ]] || fail 'Unexpected arguments'
+  [[ "$cmd" != list && "$cmd" != status ]] || printf '%-7s %-30s %-25s %s\n' PORT SSH_HOST TARGET APP
+  rc=0
+  for f in "$state"/*.info; do
+    [[ -f "$f" ]] || continue; p=${f##*/}; p=${p%.info}; valid_port "$p" || continue
+    if ! read_info "$f"; then printf 'Unreadable metadata: %s\n' "$f" >&2; rc=1; continue; fi
+    case "$cmd" in
+      stop-all) stop_one "$p" || rc=1;;
+      cleanup) if ! active "$p"; then rm -f "$f" "$state/$p.sock"; echo "Removed stale tunnel $p"; fi;;
+      *) if active "$p"; then printf '%-7s %-30s %-25s %s\n' "$p" "$mdest" "$mtarget" "$mapp"; fi;;
+    esac
+  done
+  exit "$rc";;
+esac
+app=none; host=; user=; port=; sshport=; start=65534; fixed=; target=localhost; protocol=http; path=/; identity=; timeout=10; verbose=0
+parse() {
+ while (( $# )); do
+  [[ "$1" == -* ]] || fail "Unexpected argument: $1"
+  key=${1#-}; key=${key#-}
+  case "$key" in
+   help|h) usage; exit 0;; verbose) verbose=1; shift; continue;;
+   app|host|user|port|ssh-port|start-port|local-port|target|protocol|path|identity|timeout) [[ $# -ge 2 && "$2" != -* ]] || fail "Missing value for $1";;
+   *) fail "Unknown argument: $1";;
+  esac
+  [[ "$2" != *$'\n'* && "$2" != *$'\r'* ]] || fail 'Newlines are not allowed in arguments'
+  case "$key" in
+   app) app=$2;; host) host=$2;; user) user=$2;; port) port=$2;; ssh-port) sshport=$2;; start-port) start=$2;; local-port) fixed=$2;; target) target=$2;; protocol) protocol=$2;; path) path=$2;; identity) identity=$2;; timeout) timeout=$2;;
+  esac
+  shift 2
+ done
+}
+save=; profile=
+if [[ "$1" == profile ]]; then
+ shift; action=${1:-}; (( $# )) && shift
+ case "$action" in
+  list) [[ $# == 0 ]] || fail 'Unexpected arguments'; for f in "$state/profiles"/*; do [[ -f "$f" ]] && printf '%s\n' "${f##*/}"; done; exit 0;;
+  show|delete) [[ $# == 1 ]] && valid_name "$1" || fail 'Specify a valid profile name'; f="$state/profiles/$1"; [[ -f "$f" && ! -L "$f" ]] || fail 'Profile not found'; if [[ "$action" == show ]]; then cat "$f"; else acquire; rm -f "$f"; echo "Deleted profile $1"; fi; exit 0;;
+  save) [[ $# -ge 2 ]] && valid_name "$1" || fail 'Specify profile name and options'; save=$1; case "$save" in list|status|stop|stop-all|cleanup|profile) fail "Reserved profile name";; esac; shift;;
+  *) fail 'Use profile save, list, show or delete';;
+ esac
+elif [[ "$1" != -* ]]; then
+ profile=$1; shift; valid_name "$profile" || fail 'Invalid profile name'; f="$state/profiles/$profile"
+ [[ -f "$f" && ! -L "$f" ]] || fail 'Profile not found'
+ args=(); while IFS= read -r line; do args+=("$line"); done < "$f"
+ (( ${#args[@]} )) || fail 'Empty profile'; parse "${args[@]}"
+fi
+parse "$@"
+# Normalize USER@HOST before validation, profile storage and tunnel reuse.
+if [[ "$host" == *@* ]]; then
+ embedded_user=${host%%@*}
+ host=${host#*@}
+ valid_name "$embedded_user" || fail 'Invalid username in -host'
+ [[ -z "$user" || "$user" == "$embedded_user" ]] || fail 'Conflicting usernames in -host and -user'
+ user=$embedded_user
+fi
+[[ "$host" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$ || "$host" =~ ^:[0-9a-fA-F:]+$ ]] || fail 'Specify a valid SSH host or alias'
+[[ -z "$user" ]] || valid_name "$user" || fail 'Invalid username'
+[[ "$target" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$ || "$target" =~ ^:[0-9a-fA-F:]+$ ]] || fail 'Invalid target'
+[[ "$protocol" == http || "$protocol" == https ]] || fail 'Invalid protocol'
+[[ "$path" == /* ]] || fail 'Path must begin with /'
+[[ "$timeout" =~ ^[1-9][0-9]{0,4}$ ]] || fail 'Invalid timeout'
+explicit_port=$port
+bundle=; viewer=
+case "$app" in
+ vnc|screen-sharing) port=${port:-5900};;
+ browser) :;; chrome) bundle=com.google.Chrome;; safari) bundle=com.apple.Safari;; firefox) bundle=org.mozilla.firefox;; edge) bundle=com.microsoft.edgemac;; brave) bundle=com.brave.Browser;;
+ none) [[ -n "$port" ]] || fail '-port is required when no app is selected';;
+ *) fail "Unknown app: $app";;
+esac
+# Keep port implicit in profiles, so an app override can select its own default.
+if [[ -n "$save" ]]; then
+ acquire; tmp=$(mktemp "$state/profiles/.tmp.XXXXXX") || fail 'Cannot create profile'
+ { printf '%s\n' -host "$host" -app "$app" -target "$target" -protocol "$protocol" -path "$path" -start-port "$start" -timeout "$timeout"
+ for k in user port ssh-port local-port identity; do
+  case "$k" in user) v=$user;; port) v=$explicit_port;; ssh-port) v=$sshport;; local-port) v=$fixed;; identity) v=$identity;; esac
+  [[ -z "$v" ]] || printf '%s\n' "-$k" "$v"
+ done; } > "$tmp" || fail 'Cannot write profile'
+ # Validation below precedes publishing the profile.
+fi
+if [[ "$protocol" == https ]]; then port=${port:-443}; else port=${port:-80}; fi
+valid_port "$port" && valid_port "$start" || fail 'Invalid port'
+[[ -z "$sshport" ]] || valid_port "$sshport" || fail 'Invalid SSH port'
+[[ -z "$fixed" ]] || valid_port "$fixed" || fail 'Invalid local port'
+(( 10#$start >= 1024 )) || fail 'Start port must be at least 1024'
+[[ -z "$fixed" ]] || (( 10#$fixed >= 1024 )) || fail 'Local port must be at least 1024'
+if [[ -n "$save" ]]; then
+ mv -f "$tmp" "$state/profiles/$save" || fail 'Cannot save profile'; tmp=; echo "Saved profile $save"; exit 0
+fi
+if [[ "$app" == vnc ]]; then
+ for candidate in /Applications/TigerVNC*.app "$HOME"/Applications/TigerVNC*.app; do
+  [[ -d "$candidate" ]] || continue
+  viewer=$candidate; break
+ done
+ [[ -n "$viewer" ]] || fail 'TigerVNC not found in Applications'
+elif [[ "$app" == screen-sharing ]]; then
+ bundle=com.apple.ScreenSharing
+fi
+if [[ -n "$bundle" ]]; then
+ /usr/bin/osascript -e "id of application id \"$bundle\"" >/dev/null 2>&1 || fail "Application not found: $app"
+fi
+port=$((10#$port)); p=$((10#$start)); [[ -z "$fixed" ]] || p=$((10#$fixed))
+dest=$host; [[ -z "$user" ]] || dest="$user@$host"
+forward_target=$target; [[ "$target" != *:* ]] || forward_target="[$target]"
+opts=(-o GatewayPorts=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o "ConnectTimeout=$timeout")
+[[ -z "$sshport" ]] || opts+=(-p "$sshport")
+[[ -z "$identity" ]] || opts+=(-i "$identity")
+# Hash effective SSH configuration, destination and endpoint. No private keys stored.
+config=$(ssh -G "${opts[@]}" -- "$dest" 2>/dev/null) || fail 'Cannot resolve SSH configuration'
+key=$(printf '%s\n' "$dest" "$target" "$port" "$config" | shasum -a 256) || fail 'Cannot fingerprint SSH configuration'
+key=${key%% *}
+(( verbose == 0 )) || opts+=(-v)
+acquire
+reused=0
+for f in "$state"/*.info; do
+ [[ -f "$f" ]] || continue; candidate=${f##*/}; candidate=${candidate%.info}
+ valid_port "$candidate" && read_info "$f" || continue
+ if ! active "$candidate"; then rm -f "$f" "$state/$candidate.sock"; continue; fi
+ if [[ "$mkey" == "$key" && ( -z "$fixed" || "$candidate" == "$p" ) ]]; then p=$candidate; reused=1; break; fi
+done
+if (( reused )); then printf 'Reusing tunnel on port %s\n' "$p"; else
+ while (( p >= 1024 )); do
+  sock="$state/$p.sock"; [[ ${#sock} -lt 100 ]] || fail 'Control socket path too long'
+  if [[ -e "$sock" || -e "$state/$p.info" ]] || lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
+   [[ -z "$fixed" ]] || fail "Port $p unavailable"; p=$((p-1)); continue
+  fi
+  # Establish an isolated master, then request forwarding explicitly.
+  pending=$sock
+  ssh "${opts[@]}" -f -N -M -S "$sock" -o ControlPersist=no -o RemoteCommand=none -o RequestTTY=no -o ClearAllForwardings=yes -o ExitOnForwardFailure=yes -- "$dest" || fail 'SSH connection failed'
+  while (( p >= 1024 )); do
+   tmp=$(mktemp "$state/.error.XXXXXX") || fail 'Cannot create temporary file'
+   if ssh -F /dev/null -S "$sock" -O forward -L "127.0.0.1:$p:$forward_target:$port" -- "$dest" 2> "$tmp"; then rm -f "$tmp"; tmp=; break; fi
+   cat "$tmp" >&2; rm -f "$tmp"; tmp=
+   # A failed forwarding request can have other causes; retry only if port is now occupied.
+   [[ -z "$fixed" ]] && lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1 || fail 'SSH forwarding failed'
+   # Recreate master with a matching socket name for reliable management.
+   ssh -F /dev/null -S "$sock" -O exit -- "$dest" >/dev/null 2>&1 || fail 'Cannot stop temporary master'; rm -f "$sock"; pending=; p=$((p-1)); break
+  done
+  [[ -n "$pending" ]] || continue
+  tmp=$(mktemp "$state/.info.XXXXXX") || fail 'Cannot create metadata'
+  printf '%s\n%s\n%s\n%s\n' "$dest" "$target:$port" "$app" "$key" > "$tmp" || fail 'Cannot write metadata'
+  mv "$tmp" "$state/$p.info" || fail 'Cannot publish metadata'; tmp=; pending=; break
+ done
+ (( p >= 1024 )) || fail 'No available local port'
+fi
+release
+url="$protocol://127.0.0.1:$p$path"
+printf 'Tunnel: 127.0.0.1:%s -> %s:%s via %s\nStop: tunnel-ssh stop %s\n' "$p" "$target" "$port" "$dest" "$p"
+case "$app" in
+ none) exit 0;; vnc) open -n -a "$viewer" --args "127.0.0.1::$p";; screen-sharing) open -b "$bundle" "vnc://127.0.0.1:$p";; browser) open "$url";; *) open -b "$bundle" "$url";;
+esac || fail 'Application launch failed; tunnel remains active'
